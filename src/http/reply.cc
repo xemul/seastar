@@ -117,6 +117,13 @@ sstring reply::response_line() const {
 void reply::write_body(std::optional<std::string_view> content_type, body_writer_type&& body_writer) {
     set_content_type(content_type);
     _body_writer = std::move(body_writer);
+    _body_length.reset();
+}
+
+void reply::write_body(std::optional<std::string_view> content_type, size_t len, body_writer_type&& body_writer) {
+    set_content_type(content_type);
+    _body_writer = std::move(body_writer);
+    _body_length = len;
 }
 
 void reply::write_body(std::optional<std::string_view> content_type, sstring content) {
@@ -126,7 +133,9 @@ void reply::write_body(std::optional<std::string_view> content_type, sstring con
 
 future<> reply::write_reply(output_stream<char>& out) {
     return out.write(response_line()).then([this, &out] {
-        if (_body_writer) {
+        if (_body_writer && _body_length) {
+            add_header("Content-Length", to_sstring(*_body_length));
+        } else if (_body_writer) {
             add_header("Transfer-Encoding", "chunked");
         } else {
             add_header("Content-Length", to_sstring(_content.size()));
@@ -137,6 +146,16 @@ future<> reply::write_reply(output_stream<char>& out) {
         }).then([this, &out] {
             if (_skip_body) {
                 return make_ready_future<>();
+            }
+            if (_body_writer && _body_length) {
+                return do_with(size_t(0), [this, &out] (size_t& written) {
+                    return _body_writer(http::internal::make_http_content_length_output_stream(out, *_body_length, written)).then([this, &written] {
+                        if (written != *_body_length) {
+                            return make_exception_future<>(std::runtime_error(format("partial reply body write, need {} sent {}", *_body_length, written)));
+                        }
+                        return make_ready_future<>();
+                    });
+                });
             }
             if (_body_writer) {
                 return _body_writer(http::internal::make_http_chunked_output_stream(out)).then([&out] {

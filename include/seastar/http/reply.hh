@@ -288,6 +288,38 @@ struct reply {
     }
 
     /*!
+     * \brief use an output stream to write a message body of a known length
+     *
+     * The same as write_body() with a body writer, but the reply carries a
+     * Content-Length header instead of using chunked transfer encoding, and the
+     * body is sent as is. The writer must write exactly \p len bytes; writing
+     * more fails the write, and writing fewer fails the reply, which leaves the
+     * connection unusable.
+     *
+     * A reply to a HEAD request carries the same Content-Length, and the writer
+     * is not called.
+     *
+     * \param content_type - as in write_body() above.
+     * \param len - the length of the body.
+     * \param body_writer - as in write_body() above.
+     */
+    void write_body(std::optional<std::string_view> content_type, size_t len, http::body_writer_type&& body_writer);
+
+    /*!
+     * \brief use an output stream to write a message body of a known length
+     *
+     * The same as above, but the handler can only .write() data into the stream, it will be
+     * closed (and flushed) automatically after the writer fn resolves
+     */
+    template <typename W>
+    requires std::is_invocable_r_v<future<>, W, output_stream<char>&>
+    void write_body(std::optional<std::string_view> content_type, size_t len, W&& body_writer) {
+        write_body(content_type, len, [body_writer = std::move(body_writer)] (output_stream<char>&& out) mutable -> future<> {
+            return util::write_to_stream_and_close(std::move(out), std::move(body_writer));
+        });
+    }
+
+    /*!
      * \brief Write a string as the reply
      *
      * \param content_type - is used to choose the content type of the body. Use the file extension
@@ -310,6 +342,8 @@ struct reply {
 
 private:
     http::body_writer_type _body_writer;
+    // The length of what _body_writer writes, if known.
+    std::optional<size_t> _body_length;
     friend class httpd::routes;
     friend struct ::fmt::formatter<reply>;
 };

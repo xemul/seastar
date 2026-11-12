@@ -1923,6 +1923,88 @@ SEASTAR_TEST_CASE(head_handler_no_body_chunked) {
     return head_handler_no_body(true);
 }
 
+// Replies with a body of a known length, written by a body writer.
+struct fixed_length_handler : public handler_base {
+    sstring body;
+    bool& called;
+    fixed_length_handler(sstring b, bool& c) : body(std::move(b)), called(c) {}
+    future<std::unique_ptr<http::reply>> handle(const sstring& path,
+            std::unique_ptr<http::request> req, std::unique_ptr<http::reply> rep) override {
+        rep->write_body("txt", body.size(), [this] (output_stream<char>& out) -> future<> {
+            called = true;
+            co_await out.write(body);
+        });
+        co_return std::move(rep);
+    }
+};
+
+SEASTAR_TEST_CASE(test_reply_body_of_known_length) {
+    co_await seastar::async([] {
+        loopback_connection_factory lcf(1);
+        http_server server("test");
+        server.listen(lcf.get_server_socket()).get();
+        bool called = false;
+
+        future<> client = seastar::async([&lcf] {
+            auto cln = http::client(std::make_unique<loopback_http_factory>(lcf));
+            // Twice, so that the second reply is read from the same
+            // connection after the first one's body.
+            for (int i = 0; i < 2; i++) {
+                auto req = http::request::make("GET", "test", "/test");
+                cln.make_request(std::move(req), [] (const http::reply& resp, input_stream<char>&& in) {
+                    BOOST_REQUIRE_EQUAL(resp.content_length, 10);
+                    BOOST_REQUIRE(!resp._headers.contains("Transfer-Encoding"));
+                    return seastar::async([in = std::move(in)] () mutable {
+                        BOOST_REQUIRE_EQUAL(util::read_entire_stream_contiguous(in).get(), sstring("1234567890"));
+                    });
+                }, http::reply::status_type::ok).get();
+            }
+            cln.close().get();
+        });
+
+        server._routes.put(GET, "/test", new fixed_length_handler("1234567890", called));
+
+        client.get();
+        server.stop().get();
+        BOOST_REQUIRE(called);
+    });
+}
+
+SEASTAR_TEST_CASE(test_head_reply_body_of_known_length) {
+    co_await seastar::async([] {
+        loopback_connection_factory lcf(1);
+        http_server server("test");
+        loopback_socket_impl lsi(lcf);
+        server.listen(lcf.get_server_socket()).get();
+        bool called = false;
+
+        future<> client = seastar::async([&lsi] {
+            connected_socket c_socket = lsi.connect(socket_address(ipv4_addr()), socket_address(ipv4_addr())).get();
+            input_stream<char> input(c_socket.input());
+            output_stream<char> output(c_socket.output());
+
+            output.write(sstring("HEAD /test HTTP/1.1\r\nHost: test\r\n\r\n")).get();
+            output.flush().get();
+            auto resp = input.read().get();
+            auto resp_s = std::string(resp.get(), resp.size());
+            BOOST_REQUIRE_NE(resp_s.find("200 OK"), std::string::npos);
+            // The length of the body a GET would get, but no body.
+            BOOST_REQUIRE_NE(resp_s.find("Content-Length: 10\r\n"), std::string::npos);
+            BOOST_REQUIRE_EQUAL(resp_s.find("Transfer-Encoding"), std::string::npos);
+            BOOST_REQUIRE_EQUAL(resp_s.find("\r\n\r\n"), resp_s.size() - 4);
+
+            input.close().get();
+            output.close().get();
+        });
+
+        server._routes.put(HEAD, "/test", new fixed_length_handler("1234567890", called));
+
+        client.get();
+        server.stop().get();
+        BOOST_REQUIRE(!called);
+    });
+}
+
 static future<> test_basic_content(bool streamed, bool chunked_reply) {
     return seastar::async([streamed, chunked_reply] {
         loopback_connection_factory lcf(1);
